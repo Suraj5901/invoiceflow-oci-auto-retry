@@ -62,6 +62,7 @@ def clients():
         pass_phrase=passphrase,
     )
     return (
+        oci.core.IdentityClient(config, signer=signer),
         oci.core.ComputeClient(config, signer=signer),
         oci.core.VirtualNetworkClient(config, signer=signer),
     )
@@ -133,8 +134,15 @@ def main():
     name = os.getenv("OCI_INSTANCE_NAME", "invoiceflow-a1-free").strip()
     boot_volume_gb = int(os.getenv("OCI_BOOT_VOLUME_GB", "100"))
 
-    compute, vcn = clients()
+    identity, compute, vcn = clients()
+
+    log("Preflight 1/2: verifying API user identity...")
+    user_info = identity.get_user(required("OCI_USER_OCID")).data
+    log(f"API identity verified for OCI user: {user_info.name}")
+
+    log("Preflight 2/2: verifying public subnet access...")
     verify_subnet(vcn, subnet_id)
+    log("Subnet access verified.")
 
     existing = find_existing(compute, compartment, name)
     if existing:
@@ -193,7 +201,14 @@ if __name__ == "__main__":
         log(str(exc))
         sys.exit(2)
     except oci.exceptions.ServiceError as exc:
-        log(f"OCI error {getattr(exc, 'code', 'unknown')}: {str(getattr(exc, 'message', ''))[:300]}")
+        log(
+            "OCI service error: "
+            f"status={getattr(exc, 'status', 'unknown')}, "
+            f"code={getattr(exc, 'code', 'unknown')}, "
+            f"operation={getattr(exc, 'operation_name', 'unknown')}, "
+            f"request_id={getattr(exc, 'request_id', 'unknown')}, "
+            f"message={str(getattr(exc, 'message', ''))[:300]}"
+        )
         sys.exit(1)
     except Exception as exc:
         log(f"ERROR {type(exc).__name__}: {str(exc)[:300]}")
