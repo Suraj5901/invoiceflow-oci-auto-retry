@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Safe, idempotent OCI A1 capacity retry for the configured Mumbai compartment."""
 from __future__ import annotations
@@ -24,8 +25,9 @@ def clients():
     key=required("OCI_PRIVATE_KEY")
     phrase=os.getenv("OCI_PRIVATE_KEY_PASSPHRASE","").strip() or None
     config={"user":user,"fingerprint":fingerprint,"tenancy":tenancy,"region":region}
-    signer=oci.signer.Signer(tenancy=tenancy,user=user,fingerprint=fingerprint,
-        private_key_content=key,pass_phrase=phrase)
+    signer=oci.signer.Signer(
+        tenancy=tenancy,user=user,fingerprint=fingerprint,
+        private_key_file_location=None,pass_phrase=phrase,private_key_content=key)
     return oci.core.ComputeClient(config,signer=signer),oci.core.VirtualNetworkClient(config,signer=signer)
 
 def verify_subnet(vcn,subnet_id):
