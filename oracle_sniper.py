@@ -62,7 +62,7 @@ def clients():
         pass_phrase=passphrase,
     )
     return (
-        oci.core.IdentityClient(config, signer=signer),
+        oci.identity.IdentityClient(config, signer=signer),
         oci.core.ComputeClient(config, signer=signer),
         oci.core.VirtualNetworkClient(config, signer=signer),
     )
