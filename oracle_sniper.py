@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe, idempotent OCI A1 capacity retry for the configured Mumbai compartment."""
+"""OCI A1 capacity retry for InvoiceFlow, with bounded one-minute capacity retries."""
 from __future__ import annotations
 
 import atexit
@@ -12,23 +12,21 @@ import oci
 
 
 class RetryLater(Exception):
-    pass
+    """Expected retryable condition; the next scheduled workflow run will retry."""
 
 
-def required(name):
+def required(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
     return value
 
 
-def log(message):
+def log(message: str) -> None:
     print(message, flush=True)
 
 
 def clients():
-    # The OCI Python SDK client validates a key_file path even when a signer
-    # is supplied. Materialize the GitHub secret into a private temp file.
     region = os.getenv("OCI_REGION", "ap-mumbai-1").strip()
     user = required("OCI_USER_OCID")
     fingerprint = required("OCI_FINGERPRINT")
@@ -68,7 +66,7 @@ def clients():
     )
 
 
-def verify_subnet(vcn, subnet_id):
+def verify_subnet(vcn, subnet_id: str) -> None:
     subnet = vcn.get_subnet(subnet_id).data
     if subnet.lifecycle_state != "AVAILABLE":
         raise RuntimeError(f"Subnet is not AVAILABLE: {subnet.lifecycle_state}")
@@ -76,35 +74,36 @@ def verify_subnet(vcn, subnet_id):
         raise RuntimeError("Subnet prohibits public IP assignment; use the existing public subnet.")
 
 
-def find_existing(compute, compartment, name):
-    for instance in compute.list_instances(compartment_id=compartment, limit=100).data:
+def find_existing(compute, compartment: str, name: str):
+    instances = compute.list_instances(compartment_id=compartment, limit=100).data
+    for instance in instances:
         if instance.display_name == name and instance.lifecycle_state not in ("TERMINATED", "TERMINATING"):
             return instance
     return None
 
 
-def wait_running(compute, instance_id, timeout=600):
+def wait_running(compute, instance_id: str, timeout: int = 600):
     deadline = time.monotonic() + timeout
-    last = None
+    last_state = None
     while time.monotonic() < deadline:
         instance = compute.get_instance(instance_id).data
-        if instance.lifecycle_state != last:
+        if instance.lifecycle_state != last_state:
             log(f"Instance lifecycle state: {instance.lifecycle_state}")
-            last = instance.lifecycle_state
+            last_state = instance.lifecycle_state
         if instance.lifecycle_state == "RUNNING":
             return instance
         if instance.lifecycle_state in ("TERMINATED", "TERMINATING"):
             raise RuntimeError(f"Instance entered {instance.lifecycle_state}; launch is not successful.")
         time.sleep(20)
-    raise RetryLater("Instance has not reached RUNNING yet; next scheduled run will check the same instance.")
+    raise RetryLater("Launch was accepted, but the instance has not reached RUNNING yet; next scheduled run will check it.")
 
 
-def public_ip(compute, vcn, compartment, instance_id):
+def get_public_ip(compute, vcn, compartment: str, instance_id: str) -> str:
     attachments = compute.list_vnic_attachments(
         compartment_id=compartment, instance_id=instance_id
     ).data
-    for item in attachments:
-        address = vcn.get_vnic(item.vnic_id).data.public_ip
+    for attachment in attachments:
+        address = vcn.get_vnic(attachment.vnic_id).data.public_ip
         if address:
             return address
     return "not assigned yet"
@@ -120,19 +119,29 @@ def shape_configs():
     return result
 
 
-def is_capacity_error(exc):
-    text = (str(getattr(exc, "code", "")) + " " + str(getattr(exc, "message", ""))).lower()
+def is_capacity_error(exc: oci.exceptions.ServiceError) -> bool:
+    text = (
+        str(getattr(exc, "code", ""))
+        + " "
+        + str(getattr(exc, "message", ""))
+    ).lower()
     return "capacity" in text or "out of host" in text
 
 
-def main():
+def is_rate_limit(exc: oci.exceptions.ServiceError) -> bool:
+    return getattr(exc, "status", None) == 429 or getattr(exc, "code", "") == "TooManyRequests"
+
+
+def main() -> int:
     compartment = required("OCI_COMPARTMENT_OCID")
     subnet_id = required("OCI_SUBNET_OCID")
     image_id = required("OCI_IMAGE_OCID")
     availability_domain = required("OCI_AVAILABILITY_DOMAIN")
-    ssh_key = required("OCI_SSH_PUBLIC_KEY")
-    name = os.getenv("OCI_INSTANCE_NAME", "invoiceflow-a1-free").strip()
+    ssh_public_key = required("OCI_SSH_PUBLIC_KEY")
+    instance_name = os.getenv("OCI_INSTANCE_NAME", "invoiceflow-a1-free").strip()
     boot_volume_gb = int(os.getenv("OCI_BOOT_VOLUME_GB", "100"))
+    retry_window = int(os.getenv("OCI_RETRY_WINDOW_SECONDS", "720"))
+    retry_interval = int(os.getenv("OCI_RETRY_INTERVAL_SECONDS", "60"))
 
     identity, compute, vcn = clients()
 
@@ -144,54 +153,88 @@ def main():
     verify_subnet(vcn, subnet_id)
     log("Subnet access verified.")
 
-    existing = find_existing(compute, compartment, name)
-    if existing:
-        log(f"Found existing instance {name}; verifying it is RUNNING.")
-        instance = wait_running(compute, existing.id)
-        log(f"SUCCESS: {name} is RUNNING. Public IP: {public_ip(compute, vcn, compartment, instance.id)}")
-        return 0
+    log(
+        f"Starting bounded capacity retry window: up to {retry_window // 60} minutes, "
+        f"one retry every {retry_interval} seconds after capacity responses."
+    )
+    deadline = time.monotonic() + retry_window
+    cycle = 0
 
-    for ocpus, memory_gb in shape_configs():
-        log(f"Trying VM.Standard.A1.Flex: {ocpus:g} OCPU / {memory_gb:g} GB.")
-        details = oci.core.models.LaunchInstanceDetails(
-            compartment_id=compartment,
-            availability_domain=availability_domain,
-            display_name=name,
-            shape="VM.Standard.A1.Flex",
-            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=ocpus, memory_in_gbs=memory_gb
-            ),
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                source_type="image",
-                image_id=image_id,
-                boot_volume_size_in_gbs=boot_volume_gb,
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=subnet_id, assign_public_ip=True
-            ),
-            metadata={"ssh_authorized_keys": ssh_key},
-        )
+    while time.monotonic() < deadline:
+        cycle += 1
+        log(f"Capacity retry cycle #{cycle}.")
 
-        try:
-            launched = compute.launch_instance(
-                details, retry_strategy=oci.retry.NoneRetryStrategy()
-            ).data
-        except oci.exceptions.ServiceError as exc:
-            if getattr(exc, "status", None) == 429 or getattr(exc, "code", "") == "TooManyRequests":
-                raise RetryLater("OCI rate limit (429); next scheduled run will retry.") from exc
-            if is_capacity_error(exc):
-                log(f"Capacity unavailable for {ocpus:g} OCPU/{memory_gb:g} GB; trying next size.")
-                continue
-            if getattr(exc, "code", "") == "LimitExceeded":
-                raise RuntimeError("OCI quota/limit exceeded. Stop and inspect Always Free quotas.") from exc
-            raise
+        existing = find_existing(compute, compartment, instance_name)
+        if existing:
+            log(f"Found existing instance {instance_name}; verifying it is RUNNING.")
+            instance = wait_running(compute, existing.id)
+            log(f"SUCCESS: {instance_name} is RUNNING. Public IP: {get_public_ip(compute, vcn, compartment, instance.id)}")
+            return 0
 
-        log("OCI accepted launch; waiting for RUNNING state.")
-        instance = wait_running(compute, launched.id)
-        log(f"SUCCESS: {name} is RUNNING. Public IP: {public_ip(compute, vcn, compartment, instance.id)}")
-        return 0
+        all_sizes_capacity_full = True
+        for ocpus, memory_gb in shape_configs():
+            log(f"Trying VM.Standard.A1.Flex: {ocpus:g} OCPU / {memory_gb:g} GB.")
+            details = oci.core.models.LaunchInstanceDetails(
+                compartment_id=compartment,
+                availability_domain=availability_domain,
+                display_name=instance_name,
+                shape="VM.Standard.A1.Flex",
+                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                    ocpus=ocpus, memory_in_gbs=memory_gb
+                ),
+                source_details=oci.core.models.InstanceSourceViaImageDetails(
+                    source_type="image",
+                    image_id=image_id,
+                    boot_volume_size_in_gbs=boot_volume_gb,
+                ),
+                create_vnic_details=oci.core.models.CreateVnicDetails(
+                    subnet_id=subnet_id,
+                    assign_public_ip=True,
+                ),
+                metadata={"ssh_authorized_keys": ssh_public_key},
+            )
 
-    raise RetryLater("No configured A1 size has capacity. Next scheduled run will retry.")
+            try:
+                launched = compute.launch_instance(
+                    details,
+                    retry_strategy=oci.retry.NoneRetryStrategy(),
+                ).data
+            except oci.exceptions.ServiceError as exc:
+                if is_rate_limit(exc):
+                    raise RetryLater(
+                        "OCI returned HTTP 429 TooManyRequests. Stopping API calls now; "
+                        "the next 15-minute scheduled window will retry after a cooldown."
+                    ) from exc
+                if is_capacity_error(exc):
+                    log(f"Capacity unavailable for {ocpus:g} OCPU/{memory_gb:g} GB.")
+                    continue
+                if getattr(exc, "code", "") == "LimitExceeded":
+                    raise RuntimeError(
+                        "OCI quota/limit exceeded. Stop retries and inspect Always Free quotas."
+                    ) from exc
+                raise
+
+            all_sizes_capacity_full = False
+            log("OCI accepted the launch request. Waiting for RUNNING state.")
+            instance = wait_running(compute, launched.id)
+            log(f"SUCCESS: {instance_name} is RUNNING. Public IP: {get_public_ip(compute, vcn, compartment, instance.id)}")
+            return 0
+
+        if all_sizes_capacity_full:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep_for = min(retry_interval, remaining)
+            log(
+                f"No capacity for either configured size. Waiting {int(sleep_for)} seconds "
+                "before the next capacity retry."
+            )
+            time.sleep(sleep_for)
+
+    raise RetryLater(
+        f"No A1 capacity found during this {retry_window // 60}-minute retry window. "
+        "The next scheduled workflow run will retry."
+    )
 
 
 if __name__ == "__main__":
@@ -201,6 +244,12 @@ if __name__ == "__main__":
         log(str(exc))
         sys.exit(2)
     except oci.exceptions.ServiceError as exc:
+        if is_rate_limit(exc):
+            log(
+                "OCI rate limit (HTTP 429). Stopping this run to respect throttling; "
+                "the next scheduled run will retry."
+            )
+            sys.exit(2)
         log(
             "OCI service error: "
             f"status={getattr(exc, 'status', 'unknown')}, "
