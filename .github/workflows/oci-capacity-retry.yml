@@ -3,9 +3,8 @@ name: OCI A1 capacity retry
 on:
   workflow_dispatch:
   schedule:
-    # Four runs per hour in India time, offset away from the hour boundary.
+    # Every 15 minutes. UTC schedule; four evenly spaced runs per hour.
     - cron: "11,26,41,56 * * * *"
-      timezone: "Asia/Kolkata"
 
 permissions:
   contents: read
