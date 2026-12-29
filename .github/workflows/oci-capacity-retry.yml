@@ -2,6 +2,13 @@ name: OCI A1 capacity retry
 
 on:
   workflow_dispatch:
+  # Start a fresh attempt whenever the retry script or workflow is updated on main.
+  push:
+    branches:
+      - main
+    paths:
+      - "oracle_sniper.py"
+      - ".github/workflows/oci-capacity-retry.yml"
   schedule:
     # Every 15 minutes. UTC schedule; four evenly spaced runs per hour.
     - cron: "11,26,41,56 * * * *"
