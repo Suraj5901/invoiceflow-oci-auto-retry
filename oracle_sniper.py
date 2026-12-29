@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OCI A1 capacity retry for InvoiceFlow, with bounded one-minute capacity retries."""
+"""OCI A1 capacity-aware retry for InvoiceFlow."""
 from __future__ import annotations
 
 import atexit
@@ -12,7 +12,7 @@ import oci
 
 
 class RetryLater(Exception):
-    """Expected retryable condition; the next scheduled workflow run will retry."""
+    """A retryable condition; the next scheduled workflow run can try again."""
 
 
 def required(name: str) -> str:
@@ -111,7 +111,8 @@ def get_public_ip(compute, vcn, compartment: str, instance_id: str) -> str:
 
 def shape_configs():
     result = []
-    for item in os.getenv("OCI_SHAPE_CONFIGS", "2:12,1:6").split(","):
+    raw = os.getenv("OCI_SHAPE_CONFIGS", "2:12,1:6,1:4")
+    for item in raw.split(","):
         cpu, memory = item.strip().split(":", 1)
         result.append((float(cpu), float(memory)))
     if not result:
@@ -132,6 +133,38 @@ def is_rate_limit(exc: oci.exceptions.ServiceError) -> bool:
     return getattr(exc, "status", None) == 429 or getattr(exc, "code", "") == "TooManyRequests"
 
 
+def get_capacity_statuses(compute, compartment: str, availability_domain: str, shapes):
+    requested_shapes = [
+        oci.core.models.CreateCapacityReportShapeAvailabilityDetails(
+            instance_shape="VM.Standard.A1.Flex",
+            instance_shape_config=oci.core.models.CapacityReportInstanceShapeConfig(
+                ocpus=ocpus,
+                memory_in_gbs=memory_gb,
+            ),
+        )
+        for ocpus, memory_gb in shapes
+    ]
+    report_details = oci.core.models.CreateComputeCapacityReportDetails(
+        compartment_id=compartment,
+        availability_domain=availability_domain,
+        shape_availabilities=requested_shapes,
+    )
+    report = compute.create_compute_capacity_report(
+        report_details,
+        retry_strategy=oci.retry.NoneRetryStrategy(),
+    ).data
+
+    statuses = {}
+    for item in report.shape_availabilities:
+        config = item.instance_shape_config
+        key = (float(config.ocpus), float(config.memory_in_gbs))
+        statuses[key] = (
+            item.availability_status,
+            item.available_count,
+        )
+    return statuses
+
+
 def main() -> int:
     compartment = required("OCI_COMPARTMENT_OCID")
     subnet_id = required("OCI_SUBNET_OCID")
@@ -142,6 +175,7 @@ def main() -> int:
     boot_volume_gb = int(os.getenv("OCI_BOOT_VOLUME_GB", "100"))
     retry_window = int(os.getenv("OCI_RETRY_WINDOW_SECONDS", "720"))
     retry_interval = int(os.getenv("OCI_RETRY_INTERVAL_SECONDS", "60"))
+    shapes = shape_configs()
 
     identity, compute, vcn = clients()
 
@@ -153,12 +187,12 @@ def main() -> int:
     verify_subnet(vcn, subnet_id)
     log("Subnet access verified.")
 
-    log(
-        f"Starting bounded capacity retry window: up to {retry_window // 60} minutes, "
-        f"one retry every {retry_interval} seconds after capacity responses."
-    )
     deadline = time.monotonic() + retry_window
     cycle = 0
+    log(
+        f"Starting capacity-aware retry window: up to {retry_window // 60} minutes; "
+        f"capacity checks/retries every {retry_interval} seconds."
+    )
 
     while time.monotonic() < deadline:
         cycle += 1
@@ -171,9 +205,36 @@ def main() -> int:
             log(f"SUCCESS: {instance_name} is RUNNING. Public IP: {get_public_ip(compute, vcn, compartment, instance.id)}")
             return 0
 
-        all_sizes_capacity_full = True
-        for ocpus, memory_gb in shape_configs():
-            log(f"Trying VM.Standard.A1.Flex: {ocpus:g} OCPU / {memory_gb:g} GB.")
+        log("Requesting OCI Compute Capacity Report for the configured A1 sizes...")
+        statuses = get_capacity_statuses(
+            compute, compartment, availability_domain, shapes
+        )
+
+        available_shapes = []
+        for ocpus, memory_gb in shapes:
+            status, count = statuses.get((ocpus, memory_gb), ("UNKNOWN", None))
+            count_text = str(count) if count is not None else "unknown"
+            log(
+                f"Capacity report: {ocpus:g} OCPU/{memory_gb:g} GB = "
+                f"{status}; available count = {count_text}."
+            )
+            if status == "AVAILABLE":
+                available_shapes.append((ocpus, memory_gb))
+
+        if not available_shapes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep_for = min(retry_interval, remaining)
+            log(
+                "Capacity report says none of the requested shapes are AVAILABLE. "
+                f"Waiting {int(sleep_for)} seconds before checking again."
+            )
+            time.sleep(sleep_for)
+            continue
+
+        for ocpus, memory_gb in available_shapes:
+            log(f"Capacity report says AVAILABLE; attempting {ocpus:g} OCPU/{memory_gb:g} GB.")
             details = oci.core.models.LaunchInstanceDetails(
                 compartment_id=compartment,
                 availability_domain=availability_domain,
@@ -202,11 +263,14 @@ def main() -> int:
             except oci.exceptions.ServiceError as exc:
                 if is_rate_limit(exc):
                     raise RetryLater(
-                        "OCI returned HTTP 429 TooManyRequests. Stopping API calls now; "
-                        "the next 15-minute scheduled window will retry after a cooldown."
+                        "OCI returned HTTP 429 TooManyRequests. Stopping API calls; "
+                        "the next scheduled run will retry after a cooldown."
                     ) from exc
                 if is_capacity_error(exc):
-                    log(f"Capacity unavailable for {ocpus:g} OCPU/{memory_gb:g} GB.")
+                    log(
+                        f"Capacity changed after the report for {ocpus:g} OCPU/"
+                        f"{memory_gb:g} GB. Moving to the next reported-available size."
+                    )
                     continue
                 if getattr(exc, "code", "") == "LimitExceeded":
                     raise RuntimeError(
@@ -214,25 +278,23 @@ def main() -> int:
                     ) from exc
                 raise
 
-            all_sizes_capacity_full = False
             log("OCI accepted the launch request. Waiting for RUNNING state.")
             instance = wait_running(compute, launched.id)
             log(f"SUCCESS: {instance_name} is RUNNING. Public IP: {get_public_ip(compute, vcn, compartment, instance.id)}")
             return 0
 
-        if all_sizes_capacity_full:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            sleep_for = min(retry_interval, remaining)
-            log(
-                f"No capacity for either configured size. Waiting {int(sleep_for)} seconds "
-                "before the next capacity retry."
-            )
-            time.sleep(sleep_for)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sleep_for = min(retry_interval, remaining)
+        log(
+            "Capacity report indicated availability but launch did not succeed. "
+            f"Waiting {int(sleep_for)} seconds before checking again."
+        )
+        time.sleep(sleep_for)
 
     raise RetryLater(
-        f"No A1 capacity found during this {retry_window // 60}-minute retry window. "
+        f"No launch succeeded during this {retry_window // 60}-minute retry window. "
         "The next scheduled workflow run will retry."
     )
 
