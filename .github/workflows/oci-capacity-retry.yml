@@ -4,7 +4,8 @@ name: OCI A1 capacity retry
 on:
   workflow_dispatch:
   schedule:
-    - cron: "7,37 * * * *"
+    # Every 15 minutes; offset from the top of the hour to reduce GitHub schedule contention.
+    - cron: "7,22,37,52 * * * *"
 
 permissions:
   contents: read
