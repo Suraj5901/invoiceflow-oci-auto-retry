@@ -10,8 +10,8 @@ on:
       - "oracle_sniper.py"
       - ".github/workflows/oci-capacity-retry.yml"
   schedule:
-    # Every 15 minutes in UTC; four evenly spaced runs per hour.
-    - cron: "11,26,41,56 * * * *"
+    # Every 30 minutes in UTC; twice per hour (also twice per hour in India time).
+    - cron: "0,30 * * * *"
 
 permissions:
   contents: read
@@ -50,6 +50,6 @@ jobs:
           OCI_INSTANCE_NAME: invoiceflow-a1-free
           OCI_BOOT_VOLUME_GB: "100"
           OCI_SHAPE_CONFIGS: "2:12,1:6,1:4"
-          OCI_RETRY_WINDOW_SECONDS: "720"
-          OCI_RETRY_INTERVAL_SECONDS: "60"
+          OCI_RETRY_WINDOW_SECONDS: "900"
+          OCI_RETRY_INTERVAL_SECONDS: "300"
         run: python oracle_sniper.py
